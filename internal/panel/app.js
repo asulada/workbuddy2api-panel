@@ -3547,9 +3547,28 @@ function renderCreditDim() {
   });
 }
 
-function renderUsage(d) {
-  usageData = d || {};
-  const t = usageData.totals || {};
+/* usAcctLabel 当前筛中账号的显示名（'' = 未筛）。只读 by_account 的昵称、兜底 uid
+   前 8 位——不依赖下拉列表，卡片在下拉填好之前也能出正确的抬头。 */
+function usAcctLabel(d, uid) {
+  if (!uid) return '';
+  const row = (d.by_account || []).find(r => r && String(r.key || '') === uid);
+  return (row && row.extra) || uid.slice(0, 8);
+}
+
+/* usTotalsFor 卡片取数口径：未筛账号吃全量 totals；筛了账号吃 by_account 里那一行
+   （KeyedAgg 内嵌 Agg，字段与 totals 同形，含 credits/缓存/延迟）。筛中的号本窗口
+   没有用量时返回空对象，让卡片显示 0 / —，而不是悄悄退回全量数字。 */
+function usTotalsFor(d, uid) {
+  if (!uid) return d.totals || {};
+  return (d.by_account || []).find(r => r && String(r.key || '') === uid) || {};
+}
+
+/* usRenderKpis 画「用量总览」与「积分扣除」两排卡片。取数口径由 usTotalsFor 决定：
+   未筛账号 = 全量 totals，筛了账号 = 该号在 by_account 里的合计行。调用前调用方
+   必须先校正账号下拉（usFillAcctSelect），否则 usAcctUID 可能指向已消失的号。 */
+function usRenderKpis(d) {
+  const acctName = usAcctLabel(d, usAcctUID);
+  const t = usTotalsFor(d, usAcctUID);
   const total = Number(t.total_tokens || 0);
   const pt = Number(t.prompt_tokens || 0);
   const ct = Number(t.completion_tokens || 0);
@@ -3588,14 +3607,15 @@ function renderUsage(d) {
   const winLabel = trangeLabel('usRange');
   // 服务端回显的实际区间优先（自定义区间下它就是权威口径）；滚动窗口没有回显，
   // 用控件自己的标签。
-  const rangeEcho = usageData.window_from
-    ? String(usageData.window_from).replace('T', ' ').slice(0, 16) +
-      (usageData.window_to ? ' → ' + String(usageData.window_to).replace('T', ' ').slice(0, 16) : ' → 现在')
+  const rangeEcho = d.window_from
+    ? String(d.window_from).replace('T', ' ').slice(0, 16) +
+      (d.window_to ? ' → ' + String(d.window_to).replace('T', ' ').slice(0, 16) : ' → 现在')
     : '';
   const note = (rangeEcho || winLabel ? (rangeEcho || winLabel) + ' · ' : '') +
-    (usageData.buckets || 0) + ' 个分桶' +
-    (usageData.since ? ' · 数据自 ' + usageData.since.replace('T', ' ') : '') +
-    (usageData.file_bytes ? ' · 文件 ' + (usageData.file_bytes / 1024).toFixed(1) + ' KB' : '');
+    (d.buckets || 0) + ' 个分桶' +
+    (d.since ? ' · 数据自 ' + d.since.replace('T', ' ') : '') +
+    (d.file_bytes ? ' · 文件 ' + (d.file_bytes / 1024).toFixed(1) + ' KB' : '') +
+    (acctName ? ' · 只看账号 ' + acctName : '');
   $('usNote').textContent = note;
   $('usNote').title = note; // 窄屏单行截断时靠悬停看全
 
@@ -3609,12 +3629,20 @@ function renderUsage(d) {
     usKpi(cacheRateText(t.cache_hit_tokens, t.cache_miss_tokens), '缓存命中率', 'c-mute',
       '上游前缀缓存命中 / (命中+未命中)；低命中意味着费用数倍放大');
   $('usCreditNote').textContent =
-    (usageData.credit_by_account || []).length + ' 个账号 · ' +
-    (usageData.credit_by_model || []).length + ' 个模型倍率分组 · 仅统计与积分同时观测到的 Token';
+    (acctName ? '卡片只算账号 ' + acctName + '；' : '') +
+    (d.credit_by_account || []).length + ' 个账号 · ' +
+    (d.credit_by_model || []).length + ' 个模型倍率分组 · 仅统计与积分同时观测到的 Token';
+}
 
+/* renderUsage 整个用量视图的入口：先校正账号下拉，再画卡片、明细表、时序图、
+   按小时表——四处都吃同一份账号选择。 */
+function renderUsage(d) {
+  usageData = d || {};
+  usFillAcctSelect('usChartAcct', usageData);
+  usFillAcctSelect('usHourAcct', usageData);
+  usRenderKpis(usageData);
   renderUsageDim();
   renderCreditDim();
-  usFillAcctSelect('usChartAcct', usageData);
   usRenderChart(usageData);
   renderUsageHours(usageData);
 }
@@ -3738,13 +3766,16 @@ function usRenderChart(d) {
   }
 }
 
-/* usSetAcct 账号筛选的唯一入口：两个下拉共用一份选择，改哪个都重画两块——否则会
-   出现「表看 A、图看 B」的对不上，也没法一眼确认自己筛的是谁。 */
+/* usSetAcct 账号筛选的唯一入口：两个下拉共用一份选择，改哪个都重画整块用量视图
+   （总览卡片、时序图、按小时表）——否则会「卡片算全量、图只算 A」对不上，也没法
+   一眼确认自己筛的是谁。明细表与积分扣除表仍是全量（按模型/按域没有账号交叉维度，
+   硬筛会造出不存在的数字），故不跟着变。 */
 function usSetAcct(uid) {
   usAcctUID = uid || '';
   const d = usageData || {};
   usFillAcctSelect('usChartAcct', d);
   usFillAcctSelect('usHourAcct', d);
+  usRenderKpis(d);
   usRenderChart(d);
   renderUsageHours(d);
 }

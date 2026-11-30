@@ -38,6 +38,7 @@ const ctx={$:id=>hosts[id],
  fmtTok:n=>String(Math.round(Number(n||0))),
  fmtCredit:n=>Number(n).toFixed(2),
  renderUsageChart:s=>{chartSeries=s;},
+ usRenderKpis:()=>{},
  usageData:null};
 vm.createContext(ctx);vm.runInContext(src.slice(start,end),ctx);
 const data={

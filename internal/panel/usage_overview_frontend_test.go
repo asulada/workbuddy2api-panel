@@ -30,7 +30,7 @@ const ctx = { Date, Number, String, Math, RegExp, isNaN, parseFloat, parseInt, J
 vm.createContext(ctx);
 // 切片外的依赖以桩代之：模块级状态、时区/备注/图表与两个缓存格式化函数。
 vm.runInContext(
-  'let usDim="account", usCreditDim="account", usSort="total", usageData=null;' +
+  'let usDim="account", usCreditDim="account", usSort="total", usageData=null, usAcctUID="";' +
   'function trangeLabel(){ return "近7天"; }' +
   'function remarkName(u, h){ return h; }' +
   'function renderUsageChart(){ }' +
@@ -57,6 +57,22 @@ out.emptyStats = els.usStats.innerHTML;
 
 run('dirtyOk', () => ctx.renderUsage({ totals: { requests: '3', cache_hit_tokens: '7200', cache_miss_tokens: 'x' } }));
 out.dirtyStats = els.usStats.innerHTML;
+
+// 账号筛选：卡片改吃 by_account 里该号那一行，不再是全量 totals。
+run('acctOk', () => {
+  vm.runInContext('usAcctUID="u1"', ctx);
+  ctx.renderUsage({
+    totals: { requests: 10, errors: 1, prompt_tokens: 9000, completion_tokens: 1000, total_tokens: 10000,
+      credits: 1.23, credit_samples: 3, cache_hit_tokens: 7200, cache_miss_tokens: 800 },
+    by_account: [{ key: 'u1', realm: 'cn', extra: '小号A', requests: 4, errors: 0,
+      prompt_tokens: 3000, completion_tokens: 1000, total_tokens: 4000,
+      credits: 0.5, credit_samples: 2, credit_tokens: 4000,
+      cache_hit_tokens: 3000, cache_miss_tokens: 1000,
+      avg_latency_ms: 900, avg_tokens_per_second: 30 }] });
+  out.acctStats = els.usStats.innerHTML;
+  out.acctNote = els.usNote.textContent;
+  vm.runInContext('usAcctUID=""', ctx);
+});
 console.log(JSON.stringify(out));
 `
 
@@ -85,6 +101,9 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 		EmptyStats  string `json:"emptyStats"`
 		DirtyOk     bool   `json:"dirtyOk"`
 		DirtyStats  string `json:"dirtyStats"`
+		AcctOk      bool   `json:"acctOk"`
+		AcctStats   string `json:"acctStats"`
+		AcctNote    string `json:"acctNote"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("解析 node 输出失败: %v\n%s", err, raw)
@@ -138,6 +157,22 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 	// 脏值：'7200'/'x' 应按 Number() 归零/取值，不产生 NaN%。
 	if strings.Contains(out.DirtyStats, "NaN") {
 		t.Fatalf("脏值渲染出 NaN:\n%s", out.DirtyStats)
+	}
+	// 账号筛选：卡片改吃该号在 by_account 里的合计行。
+	if out.AcctOk != true {
+		t.Fatalf("筛账号渲染抛异常: %v", out.AcctOk)
+	}
+	if !strings.Contains(out.AcctStats, "0.5") || strings.Contains(out.AcctStats, "1.23") {
+		t.Fatalf("筛账号后「总积分」应为该号的 0.5，不该是全量 1.23:\n%s", out.AcctStats)
+	}
+	if !strings.Contains(out.AcctStats, "75%") {
+		t.Fatalf("筛账号后缓存命中率应为 3000/4000 = 75%%:\n%s", out.AcctStats)
+	}
+	if !strings.Contains(out.AcctStats, "全部成功") || strings.Contains(out.AcctStats, "其中失败") {
+		t.Fatalf("筛账号后失败数应来自该号（0 次），不该沿用全量的 1 次:\n%s", out.AcctStats)
+	}
+	if !strings.Contains(out.AcctNote, "只看账号 小号A") {
+		t.Fatalf("口径说明行应写明只统计哪个账号: %q", out.AcctNote)
 	}
 }
 
