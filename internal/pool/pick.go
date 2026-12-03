@@ -98,6 +98,34 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// maxCredits 统一用**全集口径**（tier 过滤前的全部 healthy 候选）：截断排序与
 	// 抽签权重共享同一基准，两个阶段权重可比。
 	maxCredits := secondCredits(cands)
+	// 快过期积分聚焦（pool.expiring_focus，见 focus.go）：把本次候选硬压到「窗口内
+	// 快过期积分最多」的那一个号上，让它先被烧掉。
+	//
+	// 次序：**成本分层之前、top5 截断之前**。
+	//   - 排在成本分层之前：积分是**分账号的钱包**，走贵号并不消耗便宜号的余额，所以
+	//     「快到期」与「单价」不是同一维度的成本——单价买的是 token，到期时间买的是
+	//     「这笔余额还能不能存在」。窗口内将归零的那批积分机会成本接近 0，比永久余额
+	//     更便宜；不先烧它是纯损耗。反过来排（分层后再聚焦）会让 tier 1 的无观测号
+	//     把全池快过期号挡在外面：它们没有到期批次时重算为 0，真正快过期的 tier 2 号
+	//     连被比较的机会都没有（2026-12-03 实测即此形态，见 DECISIONS）。
+	//   - 取舍是显式的：聚焦命中期间 tier 0 免费号不再被优先，tier 1 探测也不再触发。
+	//     探测只在「没有任何快过期目标」时才跑——那时聚焦原样返回，分层照旧。
+	//   - 排在 top5 截断之前：目标号可能权重排在第 6 名开外（余额少但快过期积分多，
+	//     正是本功能最想烧的那种号），截断后再聚焦等于永远够不着。
+	//   - maxCredits 仍在收窄之前算：上面那条「全集口径」的契约不能因为聚焦而变成
+	//     「单号口径」，否则收窄与未收窄两条路的权重基准不可比。
+	// 条件写 `> 0` 而不是 `> 1`：即使只剩一个候选，也要跑一次本逻辑来**维护观测标记**。
+	// 只剩单候选时收窄没有意义（结果还是它），但跳过会让「本次根本没落到任何快过期号
+	// 上」这种情况得不到判定——候选长期只剩一个普通号时，focus_locked 会一直挂在上一
+	// 次选中的号上，运维看到的观测值是假的。
+	//
+	// layer 与 all 都传 cands：此刻它就是「成本分层前的可用候选全集」（优先级层已在上面
+	// 收窄过，这里是该层全集），focus.go 用它做 account_share 的占比让位判定。
+	if p.expiringFocus && len(cands) > 0 {
+		if kept := p.focusExpiringLocked(cands, cands, realm, now); len(kept) < len(cands) {
+			cands = kept
+		}
+	}
 	// 成本分层（reqModel 非空时）：按该模型的实测扣费把候选分层，只保留最优层。
 	//   0 = 已实测免费（限免期/夜间免费的号，最强偏好）
 	//   1 = 无观测（含观测过期）
@@ -163,40 +191,6 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		ti, ci := costTier(e)
 		if ti == bestTier {
 			ws = append(ws, weighted{e: e, tier: ti, cost1k: ci})
-		}
-	}
-	// 快过期积分聚焦（pool.expiring_focus，见 focus.go）：把本次候选硬压到「窗口内
-	// 快过期积分最多」的那一个号上，让它先被烧掉。
-	//
-	// 次序：**成本分层之后、top5 截断之前**。
-	//   - 排在成本分层之后：聚焦是「先烧哪个号」的问题，不是「免费还是收费」的问题。
-	//     若排在之前，目标号是 tier 2（已实测收费）而另有 tier 0 免费号时，聚焦会把
-	//     请求从免费号拽到收费号上——为了不浪费积分反而花了钱。
-	//   - 排在 top5 截断之前：目标号可能权重排在第 6 名开外（余额少但快过期积分多，
-	//     正是本功能最想烧的那种号），截断后再聚焦等于永远够不着。
-	// 收窄时保持 ws 原序（聚焦结果是单元素，序无意义；未收窄时一个都不动）。
-	// 条件写 `> 0` 而不是 `> 1`：即使只剩一个候选，也要跑一次本逻辑来**维护观测标记**。
-	// 只剩单候选时收窄没有意义（结果还是它），但跳过会让「本次根本没落到任何快过期号
-	// 上」这种情况得不到判定——候选长期只剩一个普通号时，focus_locked 会一直挂在上一
-	// 次选中的号上，运维看到的观测值是假的。
-	if p.expiringFocus && len(ws) > 0 {
-		entries := make([]*entry, len(ws))
-		for i := range ws {
-			entries[i] = ws[i].e
-		}
-		// all 传成本分层前的全集（此刻 cands 尚未被 ws 覆盖），见 focus.go 的说明。
-		if kept := p.focusExpiringLocked(entries, cands, realm, now); len(kept) < len(entries) {
-			keep := make(map[string]bool, len(kept))
-			for _, e := range kept {
-				keep[e.a.UID] = true
-			}
-			out := ws[:0]
-			for _, w := range ws {
-				if keep[w.e.a.UID] {
-					out = append(out, w)
-				}
-			}
-			ws = out
 		}
 	}
 	// 窗口用量调度（issue #112）：按 (账号, 模型) 在本窗口内已花的 token 反比降权，

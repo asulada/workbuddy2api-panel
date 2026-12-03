@@ -272,32 +272,42 @@ func TestSetExpiringFocusToggleClearsLock(t *testing.T) {
 	}
 }
 
-// TestExpiringFocusCostTierWins：成本分层优先于聚焦。快过期号因成本分层暂时不在最优层
-// 时，请求交给更便宜的层，不强行把流量拉回它；额度还在，层恢复或别的号不可用时它自然
-// 又被选中（目标现算，不需要「保锁」）。
-func TestExpiringFocusCostTierWins(t *testing.T) {
+// TestExpiringFocusBeatsCostTier：聚焦排在成本分层**之前**（2026-12-03 改）。快过期号即使
+// 落在「已实测收费」的层，也要先把窗口内余额烧掉：积分是分账号的钱包，走贵号并不省下便宜
+// 号的余额，而将归零的那批积分不花就是纯损耗。
+//
+// 反过来（分层先于聚焦）的病：无观测的 tier 1 号没有到期批次、重算恒为 0，却足以让分层只
+// 保留它们，真正的快过期号连被比较的机会都没有——线上曾整整一天是这个形态。
+//
+// 代价是免费号（tier 0）在聚焦期间被冷落，所以必须同时验证「烧完即交棒」：目标号窗口内
+// 余额归零后，分层立刻恢复生效。
+func TestExpiringFocusBeatsCostTier(t *testing.T) {
 	withNoPickGap(t)
 	p := mkPool(2, 1000, 1000)
-	p.SetCostExploreInterval(0) // 关掉 tier 探索改道：本用例只测分层
+	p.SetCostExploreInterval(0) // 关掉 tier 探索改道：本用例只测分层与聚焦的次序
 	focusCredits(p, "u0", 500, 48*time.Hour)
 	p.SetExpiringFocus(true)
 
 	if a := p.PickExcludingForModel(nil, "m"); a == nil || a.UID != "u0" {
 		t.Fatalf("应先烧 u0，实际 %v", a)
 	}
-	// u1 实测免费 → tier 0 层只有 u1；u0 落在 tier 1。请求交给 u1（层优先）。
+	// u1 实测免费 → tier 0 层只有 u1；u0 落在 tier 1。焦点仍在 u0：分层不能让位。
 	p.NoteModelCost("u1", "m", 0, 100)
-	if a := p.PickExcludingForModel(nil, "m"); a == nil || a.UID != "u1" {
-		t.Fatalf("成本分层应优先（免费层 u1 接单），实际 %v", a)
+	for i := 0; i < 5; i++ {
+		if a := p.PickExcludingForModel(nil, "m"); a == nil || a.UID != "u0" {
+			t.Fatalf("聚焦应压过成本分层（第 %d 次落到 %v）", i, a)
+		}
 	}
-	// 本次没落到 u0，观测标记必须跟着走——否则面板会显示「正在烧 u0」而实际流量在别处。
+	if st, _ := p.Status("u0"); !st.FocusLocked {
+		t.Fatalf("落点仍是 u0，观测标记应保持: %+v", st)
+	}
+	// u0 窗口内批次烧完 → 聚焦无目标，免费层 u1 立刻接管（分层恢复生效）。
+	focusCredits(p, "u0", 0, 0)
+	if a := p.PickExcludingForModel(nil, "m"); a == nil || a.UID != "u1" {
+		t.Fatalf("u0 烧完后应交给免费层 u1，实际 %v", a)
+	}
 	if st, _ := p.Status("u0"); st.FocusLocked {
 		t.Fatalf("本次落点不是 u0，观测标记应已清掉: %+v", st)
-	}
-	// u1 不可用后，快过期额度还在的 u0 立刻回到唯一候选。
-	p.Cooldown("u1", CoolSoft, time.Hour, "test")
-	if a := p.PickExcludingForModel(nil, "m"); a == nil || a.UID != "u0" {
-		t.Fatalf("u1 不可用后应继续烧 u0，实际 %v", a)
 	}
 }
 
