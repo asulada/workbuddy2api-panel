@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,6 +88,7 @@ func stateSibling(stateFile, name string) string {
 }
 
 func main() {
+	prepareDesktopUI()
 	if handled, err := updater.HandleSelfUpdate(os.Args); handled {
 		if err != nil {
 			log.Printf("[updater] %v", err)
@@ -155,7 +157,8 @@ func main() {
 	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
 	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底兜底的目录倍率上限（0 = 严格模式）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
-	p.SetReserveCredits(*cfg.Pool.ReserveCredits) // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
+	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent) // 模型 24h 窗口已用百分比阈值（0 = 关闭）
+	p.SetReserveCredits(*cfg.Pool.ReserveCredits)              // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
@@ -401,7 +404,7 @@ func main() {
 		log.Printf("保号任务覆盖禁用账号（schedule.include_disabled_in_tasks=true）：禁用号仍签到 / 活跃 / 保活 / 刷新余额，但不参与选号")
 	}
 
-	// 管理面板日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
+	// 控制台日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
 	// 面板环形缓冲，供 /panel/api/logs 读取；控制台输出行为完全不变。
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
 	// 模型白名单（issue #68）：启动时归一化一次，快照只读持有。
@@ -553,8 +556,8 @@ func main() {
 	}
 	// 日志落盘在 Ring 的后台 goroutine 里做：退出前把排队的行写完（先于上面的 panelLogs.Close 执行）。
 	defer pn.Logs().Flush()
-	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
-	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
+	log.SetOutput(io.MultiWriter(desktopLogTargets(pn.Logs())...))
+	server.SetChatLogOutput(io.MultiWriter(errTolerant{os.Stdout}, pn.Logs()))
 	// 成长任务队列排程的执行体在面板（队列逻辑唯一实现）：注入回调，避免 scheduler → panel 循环依赖。
 	sch.SetGrowthRunner(pn.RunGrowthQueueNow)
 	sch.SetSweepRunner(pn.RunTaskSweepNow)
@@ -698,7 +701,15 @@ func main() {
 	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
 	// 模型归零；倍率表当时尚未建立）。
 	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	go warmModelRates(ctx, up, p)
+	// 先等一轮代理探测再预热（issue #317）：节点的健康状况要探测过才有，重启后此刻
+	// 一个 healthy 都没有，经代理的预热请求必然拿到 "no healthy proxy available"，
+	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
+	go func() {
+		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		proxies.CheckAll(probeCtx)
+		cancel()
+		warmModelRates(ctx, up, p)
+	}()
 
 	// 诊断用：WB2API_PPROF=127.0.0.1:6060 时另起一个只跑 pprof 的监听。
 	// 默认不开启（不设环境变量就完全没有这个监听），供「并发一高就降速」这类
@@ -727,11 +738,17 @@ func main() {
 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
 		IdleTimeout: 120 * time.Second,
 	}
+	// 先显式监听再启动桌面入口，保证托盘/自动打开控制台时端口已经可用。
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		p.Flush()
+		log.Fatalf("http listen: %v", err)
+	}
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		p.Flush() // 信号触发：先落盘再做优雅停机
+		p.Flush() // 信号或托盘退出：先落盘再做优雅停机
 		// 在途请求排干窗口可配（server.shutdown_timeout，缺省 30s）：长流式 SSE
 		// 合法时长可达分钟级，固定 5s 必然把在途请求掐成连接重置；超时不再静默。
 		shutdownTimeout := cfg.ShutdownTimeoutDur
@@ -749,7 +766,9 @@ func main() {
 		log.Printf("WARN: %s", warn)
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + "/panel/"
+	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec))
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		p.Flush() // 监听失败时信号路径不会跑：这里同样兜底落盘再退
 		log.Fatalf("http: %v", err)
 	}
@@ -799,11 +818,46 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	}
 }
 
+// desktopStatsFor 生成托盘菜单的实时统计行。积分口径与面板顶部卡片一致
+// （Pool.List 的 credits / credits_total 求和），今日消耗取 usage 的实测 credit，
+// 与用量页「今天」筛选同源；没有 credit 样本时显示破折号而不是伪造的 0。
+func desktopStatsFor(p *pool.Pool, rec *usage.Recorder) desktopStatsFunc {
+	return func() desktopStats {
+		var remaining, total int64
+		for _, s := range p.List() {
+			remaining += s.Credits
+			total += s.CreditsTotal
+		}
+		credits := fmt.Sprintf("%d", remaining)
+		if total > 0 {
+			credits = fmt.Sprintf("%d / %d", remaining, total)
+		}
+
+		today := "—"
+		if rec != nil {
+			now := time.Now()
+			from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+			snap := rec.SnapshotWindow(usage.Window{From: from}, nil, nil)
+			if snap.Totals.CreditSamples > 0 {
+				today = strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", snap.Totals.Credits), "0"), ".")
+				if today == "" {
+					today = "0"
+				}
+			}
+		}
+
+		return desktopStats{
+			CreditsLine: "积分剩余/总额：" + credits,
+			TodayLine:   "今日消耗积分：" + today,
+		}
+	}
+}
+
 // listenBanner 组装启动横幅。api_key 的来源必须写明（issue #155：改了 config.json 却不
 // 生效，旧日志只写 api_key=true，看不出是 WB2A_API_KEY 覆盖了文件还是改错了文件），
 // 密钥本身只出掩码。path 传「实际加载的那份」，退回默认时传空。
 func listenBanner(listen, path, key string) string {
-	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，管理面板 http://127.0.0.1%s/panel/",
+	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，控制台 http://127.0.0.1%s/panel/",
 		listen, maskSecret(key), apiKeySource(path), panelListenPath(listen))
 }
 
@@ -923,10 +977,13 @@ func updateSettingsFrom(u *Config) updater.Settings {
 
 func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up *upstream.Client, sch *scheduler.Scheduler, gw *server.Handler, pn *panel.Panel, running ...*Config) ([]string, error) {
 	// 1) 解析原始 JSON 为 map（保留用户手写的未知键），再叠加面板提交的键。
+	// BOM 在这里剥：这里用 os.ReadFile 直读、不过 safefile.Read；ParseConfig
+	// 内部也剥一次（双保险），但 Unmarshal 用的这份必须本处先剥。
 	oldRaw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read current config: %w", err)
 	}
+	oldRaw = bytes.TrimPrefix(oldRaw, []byte{0xEF, 0xBB, 0xBF})
 	// 重启清单的比较基线：优先用「运行中配置」（含 env 覆盖与启动归一化）；
 	// 未传入（测试/旧调用）时退化为磁盘旧值。见 restartRequiredFields。
 	previous, err := ParseConfig(oldRaw)
@@ -1049,6 +1106,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring, newCfg.ExpiringSoonDur)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.SetKeepaliveRefreshWindow(newCfg.KeepaliveRefreshWindowDur)
+	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
 	p.SetReserveCredits(*newCfg.Pool.ReserveCredits)              // 保留积分热生效（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm) // 按域覆盖热生效（issue #147）
 	p.SetAccountPriority(newCfg.Pool.AccountPriority)             // 账号优先级/占比热生效（issue #62）

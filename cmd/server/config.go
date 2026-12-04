@@ -2,14 +2,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +26,7 @@ import (
 type Config struct {
 	Listen    string `json:"listen"`     // "127.0.0.1:7863"（缺省只绑回环）
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权
-	AuthDir   string `json:"auth_dir"`   // ./auths
+	AuthDir   string `json:"auth_dir"`   // %APPDATA%\workbuddy2api（旧目录自动迁移）
 	StateFile string `json:"state_file"` // ./data/state.json
 
 	// DNSServers 出站解析用的 DNS 服务器（空 = 用系统解析器）；也可用 WB2A_DNS 覆盖
@@ -295,9 +298,9 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与归属头
-		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.11.3 / GL 5.9.4 分发包）。
+		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.11.3 / GL 5.11.7 分发包）。
 		ClientVersion string `json:"client_version"`
-		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（CN 包内置 CLI 2.176.0 / GL 2.165.0）。
+		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（CN / GL 分发包当前都内置 CLI 2.176.0）。
 		CliVersion string `json:"cli_version"`
 		// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 		// 空 = 旧行为 X-Product="SaaS" 不设 X-IDE-*；配 "WorkBuddy" 则四头跟随。
@@ -342,8 +345,10 @@ type Config struct {
 		// ProxyExitLookup 代理健康探测时经该代理查一次出口画像（国家 / 住宅或机房 / ISP，
 		// proxypool/intel.go），缺省 false，热生效。每个节点每 6 小时一次第三方请求（ip-api 免费档仅明文 HTTP）。
 		ProxyExitLookup bool `json:"proxy_exit_lookup"`
-		// SanitizeBrandScope 身份类规则（品牌词）作用域："all" = 所有消息角色（默认，与上游既有行为一致）；
-		// "identity" = 仅 system/developer，其余角色按用户数据原样透传（features.sanitize_brand_scope）。
+		// SanitizeBrandScope 身份类规则（品牌词）作用域："identity" = 仅 system/developer（默认）；
+		// "all" = 所有消息角色（含 user / assistant / tool，会上游改写用户原文，慎用）。
+		// 默认取 identity：这条规则是为 system 里的身份句设计的，把它套到用户数据上会让
+		// 「原样复述」「文件里的标识符」被静默改写（issue #318）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
@@ -593,6 +598,12 @@ type Config struct {
 		// CreditFloorMaxRate 放行（让便宜新模型跑出第一笔账本），更高的仍拦。
 		// 签到回血越过 floor 自动恢复。默认 0 = 关闭；负值钳 0。
 		CreditFloor int64 `json:"credit_floor"`
+		// ModelQuotaSkipPercent 上游 usage.quota 的「该模型 24h 窗口已用百分比」阈值
+		// （#305）。达到就把该 (账号, 模型) 停车到这个窗口的重置时刻，不必先撞 6004。
+		// 0 = 关闭（默认，行为与旧版一致）；负数钳 0，>100 钳 100。
+		// 只对上游下发 usage.quota 的模型生效（免费/促销档 `-free` 那类），付费档没有该
+		// 字段。percent 是整数粒度，且 shared_models 非空时只停当前模型。
+		ModelQuotaSkipPercent int `json:"model_quota_skip_percent"`
 		// CreditFloorMaxRate 保底兜底允许的目录倍率上限（issue #30 / PR #2）。
 		// 0.2 = 便宜模型（x0.11 这类）在触底号上放行入账，x1.62 这类仍按收费拦。
 		// 0 = 严格模式（任何已知正倍率都拦）；负值钳 0。面板「积分保底」档位旁可改。
@@ -682,6 +693,165 @@ type Config struct {
 	ReloadIntervalDur time.Duration `json:"-"`
 }
 
+const legacyDefaultAuthDir = "./auths"
+
+// userConfigRoot 是 Windows 的 %APPDATA%、Linux 的 XDG 配置目录、macOS 的
+// Application Support。日志和账号凭证都挂在它下面的 workbuddy2api/ 中。
+func userConfigRoot() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// workbuddyConfigDir 是用户数据的统一根目录：Windows 下即 %APPDATA%\workbuddy2api。
+func workbuddyConfigDir() string {
+	dir := userConfigRoot()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "workbuddy2api")
+}
+
+// authDirDesktopGOOS 决定「用户配置目录」这套桌面布局是否生效：只有 Windows 桌面包
+// 需要它（双击 exe、%APPDATA%）。容器 / systemd 部署的凭证必须留在显式挂载、可备份的
+// 程序目录——挪进 $XDG_CONFIG_HOME 会让面板新加的号落在一个不在卷上的家目录里，
+// 容器重建即丢，而旧挂载目录又被同名文件挡住不再生效。测试用它验 Windows 分支。
+var authDirDesktopGOOS = runtime.GOOS
+
+// defaultAuthDir 桌面（Windows）把账号文件平铺进统一根目录；其余平台保持 ./auths。
+func defaultAuthDir() string {
+	if authDirDesktopGOOS != "windows" {
+		return legacyDefaultAuthDir
+	}
+	if dir := workbuddyConfigDir(); dir != "" {
+		return dir
+	}
+	return legacyDefaultAuthDir
+}
+
+// legacyUserAuthDir 是上一版短暂用过的 %APPDATA%\auths，仍要兼容迁移。
+func legacyUserAuthDir() string {
+	dir := userConfigRoot()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "auths")
+}
+
+// legacyNestedAuthDir 是上一版短暂用过的 %APPDATA%\workbuddy2api\auths。
+func legacyNestedAuthDir() string {
+	dir := workbuddyConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "auths")
+}
+
+type authMigration struct {
+	found  int
+	failed int
+}
+
+// migrateAuthFiles 把一个旧目录里的 workbuddy-*.json 复制到新目录。
+// 同名文件已存在时保留新文件，不覆盖用户当前在用的凭证。
+// 只要有旧账号没迁成功就记 failed，调用方据此拒绝切换 AUTH_DIR。
+func migrateAuthFiles(src, dst string) authMigration {
+	if src == "" || dst == "" || filepath.Clean(src) == filepath.Clean(dst) {
+		return authMigration{}
+	}
+	matches, err := filepath.Glob(filepath.Join(src, "workbuddy*.json"))
+	if err != nil {
+		return authMigration{}
+	}
+	files := make([]string, 0, len(matches))
+	for _, file := range matches {
+		if st, err := os.Stat(file); err == nil && !st.IsDir() {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 {
+		return authMigration{}
+	}
+	result := authMigration{found: len(files)}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		log.Printf("WARN: 创建用户账号目录 %s 失败: %v", dst, err)
+		result.failed = len(files)
+		return result
+	}
+	copied := 0
+	for _, file := range files {
+		target := filepath.Join(dst, filepath.Base(file))
+		if _, err := os.Stat(target); err == nil {
+			continue
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			log.Printf("WARN: 读取旧账号文件 %s 失败: %v", file, err)
+			result.failed++
+			continue
+		}
+		if err := safefile.Write(target, raw, 0o600); err != nil {
+			log.Printf("WARN: 迁移账号文件到 %s 失败: %v", target, err)
+			result.failed++
+			continue
+		}
+		copied++
+	}
+	if copied > 0 {
+		log.Printf("账号目录已从 %s 迁移 %d 个文件到 %s（原文件保留）", src, copied, dst)
+	}
+	return result
+}
+
+// migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
+// %APPDATA%\workbuddy2api\auths 三个旧位置。
+func migrateLegacyAuths(dst string) authMigration {
+	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+		return authMigration{}
+	}
+	var total authMigration
+	for _, src := range []string{legacyDefaultAuthDir, legacyUserAuthDir(), legacyNestedAuthDir()} {
+		r := migrateAuthFiles(src, dst)
+		total.found += r.found
+		total.failed += r.failed
+	}
+	return total
+}
+
+// applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
+// 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
+// 避免旧目录里的账号因为新目录不可写而整池消失。
+func applyAuthDirDefault(c *Config) {
+	if os.Getenv("WB2A_AUTH_DIR") != "" {
+		return
+	}
+	if authDirDesktopGOOS != "windows" {
+		return
+	}
+	dst := defaultAuthDir()
+	legacyUser := legacyUserAuthDir()
+	legacyNested := legacyNestedAuthDir()
+	if filepath.Clean(c.AuthDir) != filepath.Clean(legacyDefaultAuthDir) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(legacyUser) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(legacyNested) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(dst) {
+		return
+	}
+	migration := migrateLegacyAuths(dst)
+	if migration.failed > 0 {
+		log.Printf("WARN: %d 个旧账号未能迁移到 %s，保持 auth_dir=%s 避免号池变空",
+			migration.failed, dst, c.AuthDir)
+		return
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		log.Printf("WARN: 用户账号目录 %s 不可用: %v，保持 auth_dir=%s", dst, err, c.AuthDir)
+		return
+	}
+	c.AuthDir = dst
+}
+
 // Default 默认配置。
 func Default() *Config {
 	c := &Config{
@@ -689,7 +859,7 @@ func Default() *Config {
 		// 组合。要对外先过反代（nginx/caddy），确需直连再显式改 0.0.0.0:7863。
 		Listen:    "127.0.0.1:7863",
 		APIKey:    "",
-		AuthDir:   "./auths",
+		AuthDir:   defaultAuthDir(),
 		StateFile: "./data/state.json",
 	}
 	c.Cooldown.SoftRate = "600s"
@@ -739,7 +909,7 @@ func Default() *Config {
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
-	c.Features.SanitizeBrandScope = "all"
+	c.Features.SanitizeBrandScope = "identity"
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
@@ -825,6 +995,7 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	applyEnv(c)
+	applyAuthDirDefault(c)
 	if err := c.normalize(); err != nil {
 		return nil, err
 	}
@@ -833,7 +1004,9 @@ func Load(path string) (*Config, error) {
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
 // 面板保存配置走这条路径：与 Load 完全同一套解析/校验逻辑，避免两处漂移。
+// UTF-8 BOM 在这里剥（saveConfig 用 os.ReadFile 直读，不过 safefile.Read）。
 func ParseConfigInto(raw []byte, c *Config) (*Config, error) {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if err := json.Unmarshal(raw, c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -860,7 +1033,8 @@ func WriteDefault(path string) (string, error) {
 	key := "sk-" + base64.RawURLEncoding.EncodeToString(raw)
 	c := Default()
 	c.APIKey = key
-	_ = c.normalize() // Default() 全合法，normalize 仅补齐 header/idle 超时的展示值
+	migrateLegacyAuths(c.AuthDir) // 删掉旧 config 后重建也别把老账号丢在程序目录
+	_ = c.normalize()             // Default() 全合法，normalize 仅补齐 header/idle 超时的展示值
 	out, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal config: %w", err)
@@ -1124,6 +1298,9 @@ func splitCSV(raw string) []string {
 
 func (c *Config) normalize() error {
 	var err error
+	if strings.TrimSpace(c.AuthDir) == "" {
+		c.AuthDir = defaultAuthDir()
+	}
 	if err = c.normalizeThinking(); err != nil {
 		return err
 	}
