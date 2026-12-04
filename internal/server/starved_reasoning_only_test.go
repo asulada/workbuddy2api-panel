@@ -142,6 +142,18 @@ func TestChatNoRescueWhenStarvedOff(t *testing.T) {
 	}
 }
 
+// segNormalStop 正常答完的一段：有正文、finish_reason=stop、无工具调用。
+//
+// 不能拿 testSeg1Text 当「正常答完」用——它的 finish_reason 是 length（正文被截断），
+// 配上本测试传入的 floor=8192 与客户端 max_tokens=4096，恰好落进
+// limitedButContinuable 的「额度被网关抬过」例外，会触发一次**合法续写**
+// （continue.go:939 / :911-919），于是「不该重发」的断言失败，掩盖了真正要测的
+// 「开关关掉时不打 WARN」。
+const segNormalStop = `data: {"id":"cmpl-stop","choices":[{"index":0,"delta":{"role":"assistant","content":"你好"}}]}` + "\n\n" +
+	`data: {"id":"cmpl-stop","choices":[{"index":0,"delta":{"content":"世界"}}]}` + "\n\n" +
+	`data: {"id":"cmpl-stop","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n" +
+	"data: [DONE]\n\n"
+
 // TestChatStarvedOffQuietUnlessShapeHits 开关关着、但这一轮是正常答完的（有正文、
 // finish=stop）：不能打「救援已关闭」。否则每个请求一行 WARN，反而看不出真正被
 // 放弃的轮次——这正是把开关判据放到形态判据之后的原因。
@@ -151,7 +163,7 @@ func TestChatStarvedOffQuietUnlessShapeHits(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(testSeg1Text)), 8192)
+		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segNormalStop)), 8192)
 	r.starvedOff = true
 	if _, err := io.ReadAll(r); err != nil {
 		t.Fatalf("read: %v", err)
