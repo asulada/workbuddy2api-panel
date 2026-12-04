@@ -527,3 +527,36 @@ func TestExpiringFocusNoCandidateFallsBackAndLogsOnce(t *testing.T) {
 		t.Fatalf("停摆只应告警一次，实际 %d 次：%s", c, buf.String())
 	}
 }
+
+// TestExpiringFocusLogsTargetChangeOnce：命中时打一条「现在烧谁」，且只在目标换人时打。
+// 与上一条停摆告警对称——一条报「没在烧」，一条报「在烧谁」，合起来日志自己就能回答
+// 「功能有没有在跑」，不必去面板读 focus_locked（那个标记只反映最近一次 pick，粘性会话
+// 期间会一直停在旧值上）。
+func TestExpiringFocusLogsTargetChangeOnce(t *testing.T) {
+	withNoPickGap(t)
+	p := mkPool(3, 100000, 1000, 1000)
+	focusCredits(p, "u1", 500, 12*time.Hour) // 先到期
+	focusCredits(p, "u2", 500, 24*time.Hour)
+	p.SetExpiringFocus(true)
+
+	prev := log.Writer()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	if got := pickAll(p, 5); got["u1"] != 5 {
+		t.Fatalf("前提：聚焦应独占 u1，实际 %v", got)
+	}
+	if c := strings.Count(buf.String(), "目标=u1"); c != 1 {
+		t.Fatalf("同一目标只应打一条，实际 %d 条：%s", c, buf.String())
+	}
+
+	buf.Reset()
+	p.SetCreditsDetailed("u1", 1000, 1000, 0, time.Time{}, 0) // u1 窗口内烧完 → 目标换 u2
+	if got := pickAll(p, 5); got["u2"] != 5 {
+		t.Fatalf("前提：应换到 u2，实际 %v", got)
+	}
+	if c := strings.Count(buf.String(), "目标=u2"); c != 1 {
+		t.Fatalf("目标换人后应再打一条，实际 %d 条：%s", c, buf.String())
+	}
+}

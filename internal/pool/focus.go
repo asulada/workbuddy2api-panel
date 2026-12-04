@@ -27,6 +27,8 @@ package pool
 import (
 	"log"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 )
 
 // SetExpiringFocus 注入快过期积分聚焦开关（pool.expiring_focus，默认关）。
@@ -42,6 +44,7 @@ func (p *Pool) SetExpiringFocus(enabled bool) {
 	p.expiringFocus = enabled
 	p.expiringFocusUID = map[string]string{}
 	p.expiringFocusDry = map[string]bool{}
+	p.expiringFocusLogged = map[string]string{}
 }
 
 // focusExpiringLocked 把候选收窄到「最快到期」的那一个号；无法聚焦时原样返回。
@@ -73,10 +76,12 @@ func (p *Pool) focusExpiringLocked(layer, all []*entry, realm string, now time.T
 		// 「功能在跑但整池停摆」，与「一直没积分」外观相同，故留一条日志。
 		p.noteFocusDryLocked(realm, len(layer))
 		p.noteFocusTargetLocked(realm, "")
+		delete(p.expiringFocusLogged, realm) // 停摆解除后重新命中要再报一次
 		return layer
 	}
 	delete(p.expiringFocusDry, realm) // 恢复：下次再停摆时重新告警一次
 	p.noteFocusTargetLocked(realm, best.a.UID)
+	p.noteFocusTargetLogLocked(realm, best)
 	return []*entry{best}
 }
 
@@ -169,6 +174,41 @@ func (p *Pool) noteFocusTargetLocked(realm, uid string) {
 		p.expiringFocusUID = map[string]string{}
 	}
 	p.expiringFocusUID[realm] = uid
+}
+
+// noteFocusTargetLogLocked 目标换人时打一条「命中」日志。
+//
+// 为什么要有：noteFocusDryLocked 只在「一个候选都没有」时说话，命中时全程静默——于是
+// 「配置有没有真的生效、现在烧的是谁」只能去面板看 focus_locked，而那个标记只反映最近
+// 一次走 pick() 的选号，粘性会话期间会一直停在旧值上。补上这条，日志自己就能回答。
+//
+// 为什么只在变化时打：目标是确定性排序现算的（见文件顶部），同一目标下每笔请求都会走到
+// 这里；逐请求打等于有流量时每行一条。
+//
+// 为什么挂在选号路径、而不是余额刷新：聚焦要自证的是「这次确实独占了这个号」，只有选号
+// 那一刻才算数；放进 scheduler 的刷新里算出的是「下一轮将会烧谁」，而且每轮扫全池会让
+// 两个域各多一条。代价是没请求就没有这行——某域长时间没有新会话时，目标即使换过也不留
+// 痕迹。这是刻意取舍：宁可少一条，不要把日志变成定时噪音。
+//
+// 调用方须持 p.mu。
+func (p *Pool) noteFocusTargetLogLocked(realm string, best *entry) {
+	if p.expiringFocusLogged == nil { // 包内直接构造 Pool 时可能是 nil
+		p.expiringFocusLogged = map[string]string{}
+	}
+	if p.expiringFocusLogged[realm] == best.a.UID {
+		return
+	}
+	p.expiringFocusLogged[realm] = best.a.UID
+	r := realm
+	if r == "" { // 与 Auth.Realm 的归一化口径一致，避免日志里出现 realm=
+		r = "cn"
+	}
+	deadline := "未知"
+	if !best.creditsEarliestExpiry.IsZero() {
+		deadline = best.creditsEarliestExpiry.Format(time.RFC3339)
+	}
+	log.Printf("INFO: [pool] 快过期积分聚焦：realm=%s 目标=%s 窗口内 %d 分 / 最早 %s 到期 → 新会话独占该号，直到这批烧完",
+		r, logfmt.Label(best.a.UID, best.a.Nickname), best.creditsExpiring, deadline)
 }
 
 // focusBetter 报告 a 是否比 b 更适合当聚焦目标（判据见 focusCandidateLocked）。

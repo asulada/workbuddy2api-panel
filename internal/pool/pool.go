@@ -128,6 +128,11 @@ type Pool struct {
 	// 只把「功能静默停摆」变成一条可观测事件：某个 realm 从有候选变成零候选时打一条，
 	// 恢复时静默清掉。运行态，不落 state.json。
 	expiringFocusDry map[string]bool
+	// expiringFocusLogged 聚焦「命中」那条日志的去抖（realm → 上次打过的目标 uid）。
+	// 只在目标换人（含从无到有）时打一条：同一目标下的后续选号静默，否则有流量时就是
+	// 逐请求一行。与 expiringFocusDry 对称——一个报「停摆」，一个报「命中」，合起来才能
+	// 回答「功能有没有在跑、现在烧的是谁」。运行态，不落 state.json。
+	expiringFocusLogged map[string]string
 	// randInt64N 仅供测试注入确定性随机源；nil 时用 math/rand/v2 全局源。
 	// 生产代码不应设置此字段。
 	randInt64N func(n int64) int64
@@ -174,6 +179,7 @@ func New(stateFp string) *Pool {
 		exploreLast:         map[string]time.Time{},
 		expiringFocusUID:    map[string]string{},
 		expiringFocusDry:    map[string]bool{},
+		expiringFocusLogged: map[string]string{},
 		strategy:            StrategyWeighted,
 		scheduling:          map[string]scheduleCursor{},
 	}
