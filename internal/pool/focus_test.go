@@ -29,6 +29,19 @@ func focusCredits(p *Pool, uid string, expiring int64, expiresIn time.Duration) 
 	p.SetCreditsDetailed(uid, credits, credits, expiring, at, expiring)
 }
 
+// focusCreditsAt 同 focusCredits，但到期时刻由调用方给定。
+//
+// 为什么需要：focusBetter 的主轴是**到期时刻**（见 focus.go），差 1ns 也算「先到期」。
+// 两个号各自 time.Now() 现算即是天然不同的到期时刻，于是「同一到期时刻、只比金额」
+// 这类判据根本轮不到金额说话——用例会随两次 Now() 落在哪一纳秒而飘。
+func focusCreditsAt(p *Pool, uid string, expiring int64, at time.Time) {
+	credits := expiring
+	if credits < 1000 {
+		credits = 1000
+	}
+	p.SetCreditsDetailed(uid, credits, credits, expiring, at, expiring)
+}
+
 // TestExpiringFocusBurnsSingleAccount：开启后流量全部落到「最快到期」的那个号，而不是
 // 余额最多的号——这正是它与加权路由的区别。
 func TestExpiringFocusBurnsSingleAccount(t *testing.T) {
@@ -243,8 +256,11 @@ func TestExpiringFocusRealmScoped(t *testing.T) {
 func TestSetExpiringFocusToggleClearsLock(t *testing.T) {
 	withNoPickGap(t)
 	p := mkPool(3, 1000, 1000, 1000)
-	focusCredits(p, "u1", 500, 48*time.Hour)
-	focusCredits(p, "u2", 100, 48*time.Hour)
+	// 两个号共用同一个到期时刻：判据退到「窗口内金额多者先烧」。否则 focusBetter 的
+	// 主轴（先到期者先烧）由 time.Now() 的纳秒差决定，本用例就成了掷骰子。
+	deadline := time.Now().Add(48 * time.Hour)
+	focusCreditsAt(p, "u1", 500, deadline)
+	focusCreditsAt(p, "u2", 100, deadline)
 	p.SetExpiringFocus(true)
 	p.Pick()
 	if st, _ := p.Status("u1"); !st.FocusLocked {
@@ -265,7 +281,7 @@ func TestSetExpiringFocusToggleClearsLock(t *testing.T) {
 		}
 	}
 	// 再开启：重新按当下的金额选（此时 u2 已被抬到最多 → 锁 u2）。
-	focusCredits(p, "u2", 900, 48*time.Hour)
+	focusCreditsAt(p, "u2", 900, deadline)
 	p.SetExpiringFocus(true)
 	if got := pickAll(p, 5); got["u2"] != 5 {
 		t.Fatalf("重新开启后应按新金额锁 u2，实际 %v", got)
