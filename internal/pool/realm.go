@@ -120,16 +120,18 @@ func (p *Pool) NewSessionUIDsForModelRealm(model, realm string) []string {
 		return out
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if !p.expiringFocus {
+		p.mu.RUnlock()
 		return out
 	}
 	// 让位判据与 focusExpiringLocked 同源：显式配置优先于自动聚焦。
 	if p.strategy != "" && p.strategy != StrategyWeighted {
+		p.mu.RUnlock()
 		return out
 	}
 	for _, e := range p.byUID {
 		if p.shareOf(e.a.UID) > 0 {
+			p.mu.RUnlock()
 			return out
 		}
 	}
@@ -144,14 +146,25 @@ func (p *Pool) NewSessionUIDsForModelRealm(model, realm string) []string {
 			best = e
 		}
 	}
-	if best == nil {
+	var target focusTarget
+	if best != nil {
+		target = focusTargetOf(best)
+	}
+	p.mu.RUnlock()
+	if target.uid == "" {
 		return out // 没有任何号持有窗口内快过期积分：照常散列，别把新会话饿死
 	}
+	// 记下「这一轮新会话投给了谁」：线上流量几乎都走这条（粘性命中不选号、pick() 只在
+	// 无会话键或回落时跑），不在这里记，面板的 focus_locked 与命中日志就永远是空的。
+	p.mu.Lock()
+	p.noteFocusTargetLocked(realm, target.uid)
+	p.noteFocusTargetLogLocked(realm, target)
+	p.mu.Unlock()
 	// 目标号在 out 里可能出现多次（虚拟实例权重按 slots 重复）：保留全部副本，
 	// 保持「虚拟实例权重」语义不变。
 	kept := make([]string, 0, len(out))
 	for _, u := range out {
-		if u == best.a.UID {
+		if u == target.uid {
 			kept = append(kept, u)
 		}
 	}

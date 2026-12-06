@@ -576,3 +576,34 @@ func TestExpiringFocusLogsTargetChangeOnce(t *testing.T) {
 		t.Fatalf("目标换人后应再打一条，实际 %d 条：%s", c, buf.String())
 	}
 }
+
+// TestNewSessionFocusLogsAndLocks：**新会话分配**这条路径也要写观测与命中日志。
+//
+// 为什么单独一条：线上绝大多数请求是粘性命中（不选号）或新会话首轮（走
+// NewSessionUIDsForModelRealm），pick() 只在没有会话键或回落时才跑。只给 pick() 挂
+// 日志，等于日志永远不打——2026-12-06 实测 44 小时、971 条 [pool] 日志里一条命中都没有。
+func TestNewSessionFocusLogsAndLocks(t *testing.T) {
+	withNoPickGap(t)
+	p := mkPool(3, 100000, 1000, 1000)
+	focusCredits(p, "u1", 500, 12*time.Hour) // 先到期
+	focusCredits(p, "u2", 500, 24*time.Hour)
+	p.SetExpiringFocus(true)
+
+	prev := log.Writer()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	for i := 0; i < 5; i++ {
+		got := p.NewSessionUIDsForModelRealm("m", "cn")
+		if len(got) == 0 || got[0] != "u1" {
+			t.Fatalf("iter %d: 新会话应只投 u1，实际 %v", i, got)
+		}
+	}
+	if c := strings.Count(buf.String(), "目标=u1"); c != 1 {
+		t.Fatalf("同一目标只应打一条，实际 %d 条：%s", c, buf.String())
+	}
+	if st, _ := p.Status("u1"); !st.FocusLocked {
+		t.Fatalf("新会话命中后应标记聚焦锁定: %+v", st)
+	}
+}

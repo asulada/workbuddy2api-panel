@@ -81,8 +81,30 @@ func (p *Pool) focusExpiringLocked(layer, all []*entry, realm string, now time.T
 	}
 	delete(p.expiringFocusDry, realm) // 恢复：下次再停摆时重新告警一次
 	p.noteFocusTargetLocked(realm, best.a.UID)
-	p.noteFocusTargetLogLocked(realm, best)
+	p.noteFocusTargetLogLocked(realm, focusTargetOf(best))
 	return []*entry{best}
+}
+
+// focusTarget 一次选号命中时的聚焦目标快照。
+//
+// 为什么单独拷一份：命中日志有两条产生路径（pick() 与「新会话首轮分配」），后者在
+// RLock 里算出目标、释放锁之后才写观测表与日志，拿 entry 指针出去读字段会与并发写
+// 撞车；先把要用的四个标量取出来，脱离锁也安全。
+type focusTarget struct {
+	uid      string
+	nickname string
+	expiring int64
+	deadline time.Time
+}
+
+// focusTargetOf 从 entry 取快照。调用方须持 p.mu。
+func focusTargetOf(e *entry) focusTarget {
+	return focusTarget{
+		uid:      e.a.UID,
+		nickname: e.a.Nickname,
+		expiring: e.creditsExpiring,
+		deadline: e.creditsEarliestExpiry,
+	}
 }
 
 // shareCandidateLocked 报告候选里是否存在配了占比的账号（无 → false）。
@@ -190,25 +212,29 @@ func (p *Pool) noteFocusTargetLocked(realm, uid string) {
 // 两个域各多一条。代价是没请求就没有这行——某域长时间没有新会话时，目标即使换过也不留
 // 痕迹。这是刻意取舍：宁可少一条，不要把日志变成定时噪音。
 //
-// 调用方须持 p.mu。
-func (p *Pool) noteFocusTargetLogLocked(realm string, best *entry) {
+// **两条选号路径共用这一份**（pick() 与 NewSessionUIDsForModelRealm）：线上绝大多数
+// 请求是粘性命中或新会话首轮，都不经过 pick()，只挂在 pick() 上等于永远不打——
+// 2026-12-06 实测 44 小时 971 条 [pool] 日志里没有一条命中，就是踩了这个。
+//
+// 调用方须持 p.mu（写锁）。
+func (p *Pool) noteFocusTargetLogLocked(realm string, t focusTarget) {
 	if p.expiringFocusLogged == nil { // 包内直接构造 Pool 时可能是 nil
 		p.expiringFocusLogged = map[string]string{}
 	}
-	if p.expiringFocusLogged[realm] == best.a.UID {
+	if p.expiringFocusLogged[realm] == t.uid {
 		return
 	}
-	p.expiringFocusLogged[realm] = best.a.UID
+	p.expiringFocusLogged[realm] = t.uid
 	r := realm
 	if r == "" { // 与 Auth.Realm 的归一化口径一致，避免日志里出现 realm=
 		r = "cn"
 	}
 	deadline := "未知"
-	if !best.creditsEarliestExpiry.IsZero() {
-		deadline = best.creditsEarliestExpiry.Format(time.RFC3339)
+	if !t.deadline.IsZero() {
+		deadline = t.deadline.Format(time.RFC3339)
 	}
 	log.Printf("INFO: [pool] 快过期积分聚焦：realm=%s 目标=%s 窗口内 %d 分 / 最早 %s 到期 → 新会话独占该号，直到这批烧完",
-		r, logfmt.Label(best.a.UID, best.a.Nickname), best.creditsExpiring, deadline)
+		r, logfmt.Label(t.uid, t.nickname), t.expiring, deadline)
 }
 
 // focusBetter 报告 a 是否比 b 更适合当聚焦目标（判据见 focusCandidateLocked）。
